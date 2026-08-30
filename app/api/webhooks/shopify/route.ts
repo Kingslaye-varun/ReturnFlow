@@ -1,18 +1,43 @@
 import { NextRequest, NextResponse } from 'next/server';
+import crypto from 'crypto';
 import { parseShopifyWebhookOrder, processIntake } from '@/lib/agents/intake';
 import { evaluateEligibility } from '@/lib/agents/eligibility';
 
+function verifyShopifyHmac(rawBody: string, hmacHeader: string | null, secret: string): boolean {
+  if (!hmacHeader) return false;
+
+  const computedHmac = crypto
+    .createHmac('sha256', secret)
+    .update(rawBody, 'utf8')
+    .digest('base64');
+
+  // timingSafeEqual requires equal-length buffers, so bail out early if lengths differ
+  const a = Buffer.from(computedHmac);
+  const b = Buffer.from(hmacHeader);
+  if (a.length !== b.length) return false;
+
+  return crypto.timingSafeEqual(a, b);
+}
+
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
-    const sellerId = req.nextUrl.searchParams.get('seller_id') || 'seller_bombay_threads';
+    // Read the RAW body first — parsing to JSON before verifying can change
+    // whitespace/formatting and break the signature comparison.
+    const rawBody = await req.text();
 
-    // Verify HMAC if secret is provided in production
     const hmacHeader = req.headers.get('x-shopify-hmac-sha256');
     const webhookSecret = process.env.SHOPIFY_WEBHOOK_SECRET;
-    if (webhookSecret && !webhookSecret.includes('your_') && !hmacHeader) {
-      return NextResponse.json({ error: 'Missing HMAC signature' }, { status: 401 });
+    const sellerId = req.nextUrl.searchParams.get('seller_id') || 'seller_bombay_threads';
+
+    if (!webhookSecret || webhookSecret.includes('your_')) {
+      // No real secret configured yet (e.g. local dev before you've set one).
+      // Fine to allow through in dev, but this must never ship to production.
+      console.warn('[Shopify Webhook] No webhook secret configured — skipping verification. DEV ONLY.');
+    } else if (!verifyShopifyHmac(rawBody, hmacHeader, webhookSecret)) {
+      return NextResponse.json({ error: 'Invalid HMAC signature' }, { status: 401 });
     }
+
+    const body = JSON.parse(rawBody);
 
     // Step 1: Intake Agent converts Shopify payload into structured return request
     const intakePayload = parseShopifyWebhookOrder(body, sellerId);
